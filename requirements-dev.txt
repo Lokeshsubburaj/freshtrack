@@ -1,0 +1,5 @@
+boto3
+pytest
+moto[dynamodb]
+tzdata
+cfn-lint

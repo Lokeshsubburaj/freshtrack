@@ -1,0 +1,105 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  FreshTrack - Week 1. Tracks fresh produce batches (deliveries) and sales,
+  then works out which labelled items need a markdown today or tomorrow
+  (expected units left = ordered - sold).
+
+Parameters:
+  StageName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]          # Graviton: cheaper per ms
+    MemorySize: 256
+    Timeout: 10
+    CodeUri: src/
+    Tracing: Active                 # X-Ray on from day one (Week 4 topic)
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref FreshTrackTable
+        STORE_ID: brisbane-001
+        TZ_NAME: Australia/Brisbane
+  Api:
+    TracingEnabled: true
+
+Resources:
+  # ---------- API ----------
+  FreshTrackApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref StageName
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          ThrottlingRateLimit: 20   # requests/sec
+          ThrottlingBurstLimit: 40
+
+  # ---------- Table (single-table design) ----------
+  FreshTrackTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete          # dev project: tear down cleanly
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: PK, AttributeType: S }
+        - { AttributeName: SK, AttributeType: S }
+        - { AttributeName: GSI1PK, AttributeType: S }
+        - { AttributeName: GSI1SK, AttributeType: S }
+      KeySchema:
+        - { AttributeName: PK, KeyType: HASH }
+        - { AttributeName: SK, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1           # "all batches of one SKU, oldest expiry first"
+          KeySchema:
+            - { AttributeName: GSI1PK, KeyType: HASH }
+            - { AttributeName: GSI1SK, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      TimeToLiveSpecification:
+        AttributeName: ttl          # old batches auto-delete 30 days after expiry
+        Enabled: true
+
+  # ---------- Functions ----------
+  BatchesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: batches.handler
+      Description: Create / list / get / delete delivery batches
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref FreshTrackTable }
+      Events:
+        Create: { Type: Api, Properties: { RestApiId: !Ref FreshTrackApi, Path: /batches, Method: post } }
+        List:   { Type: Api, Properties: { RestApiId: !Ref FreshTrackApi, Path: /batches, Method: get } }
+        Get:    { Type: Api, Properties: { RestApiId: !Ref FreshTrackApi, Path: "/batches/{batchId}", Method: get } }
+        Delete: { Type: Api, Properties: { RestApiId: !Ref FreshTrackApi, Path: "/batches/{batchId}", Method: delete } }
+
+  SalesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: sales.handler
+      Description: Record a sale and allocate it to the oldest batches first
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref FreshTrackTable }
+      Events:
+        Sale: { Type: Api, Properties: { RestApiId: !Ref FreshTrackApi, Path: /sales, Method: post } }
+
+  MarkdownsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: markdowns.handler
+      Description: The 2pm markdown list - what is expiring and how many should be left
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref FreshTrackTable }   # least privilege: read only
+      Events:
+        List: { Type: Api, Properties: { RestApiId: !Ref FreshTrackApi, Path: /markdowns, Method: get } }
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for the API
+    Value: !Sub "https://${FreshTrackApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+  TableName:
+    Value: !Ref FreshTrackTable
